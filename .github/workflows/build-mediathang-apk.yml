@@ -1,0 +1,40 @@
+name: Build MediaThang Android 14 APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Compile MediaThang.apk
+        env:
+          ALPHA_VANTAGE_API_KEY: ${{ secrets.ALPHA_VANTAGE_API_KEY }}
+        run: |
+          gradle -p android-companion assembleDebug --no-daemon
+          cp android-companion/app/build/outputs/apk/debug/app-debug.apk MediaThang.apk
+          ls -lh MediaThang.apk
+
+      - name: Upload MediaThang.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MediaThang-APK
+          path: MediaThang.apk
+          retention-days: 30

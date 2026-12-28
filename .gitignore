@@ -1,0 +1,29 @@
+# Dependencies & build output
+node_modules/
+build/
+dist/
+dist-device/
+coverage/
+*.apk
+
+# Android Companion local & Gradle build artifacts
+android-companion/.gradle/
+android-companion/build/
+android-companion/app/build/
+android-companion/local.properties
+android-companion/.idea/
+
+# Environment & secrets (never commit tokens or cookies)
+.env*
+!.env.example
+
+# AI Studio temporary attachments & workspace artifacts
+.aistudio/
+public/assets/aistudio/
+
+# OS & editor files (Windows / macOS / Linux)
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.log
+*.swp

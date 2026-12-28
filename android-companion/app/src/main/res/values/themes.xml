@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MediaThangCompanion" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#45D9F8</item>
+        <item name="colorOnPrimary">#0A141A</item>
+        <item name="colorSecondary">#C054FF</item>
+        <item name="colorOnSecondary">#190A24</item>
+        <item name="colorTertiary">#36F29A</item>
+        <item name="android:statusBarColor">#0D1117</item>
+        <item name="android:navigationBarColor">#0D1117</item>
+        <item name="android:windowBackground">#11161C</item>
+    </style>
+</resources>
