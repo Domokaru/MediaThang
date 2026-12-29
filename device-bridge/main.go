@@ -1,0 +1,542 @@
+package main
+
+import (
+	"bufio"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+)
+
+const (
+	// Dedicated MediaThang Bluetooth RFCOMM SPP UUID (avoids conflicts with stock Nocturne / Android Auto)
+	mediathangSppUUID = "7e57c0de-1337-4a8e-9c12-6d6564696174"
+	profileObjectPath = dbus.ObjectPath("/app/mediathang/spp")
+	listenAddr        = "127.0.0.1:5055"
+	wsGUID            = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	maxLineBytes      = 2 * 1024 * 1024 // 2 MiB to comfortably carry 300x300 JPEG base64 artwork
+)
+
+type wsClient struct {
+	conn net.Conn
+	br   *bufio.Reader
+	mu   sync.Mutex
+}
+
+func (c *wsClient) sendText(payload []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	_ = c.conn.SetWriteDeadline(time.Now().Add(4 * time.Second))
+	return writeWSFrame(c.conn, 0x1, payload)
+}
+
+func (c *wsClient) sendPing() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	_ = c.conn.SetWriteDeadline(time.Now().Add(4 * time.Second))
+	return writeWSFrame(c.conn, 0x9, []byte("mt"))
+}
+
+func (c *wsClient) sendPong(payload []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	_ = c.conn.SetWriteDeadline(time.Now().Add(4 * time.Second))
+	return writeWSFrame(c.conn, 0xA, payload)
+}
+
+func (c *wsClient) close() {
+	_ = c.conn.Close()
+}
+
+type BridgeHub struct {
+	mu                sync.Mutex
+	phoneWriteMu      sync.Mutex // Serializes concurrent WebSocket RPC writes onto the Bluetooth RFCOMM stream
+	clients           map[*wsClient]struct{}
+	phoneFile         *os.File
+	phoneDevice       string
+	lastMediaFrame    []byte
+	lastLocationFrame []byte
+	lastConfigFrame   []byte
+}
+
+func newBridgeHub() *BridgeHub {
+	return &BridgeHub{
+		clients: make(map[*wsClient]struct{}),
+	}
+}
+
+func (h *BridgeHub) statusPayloadLocked() []byte {
+	connected := h.phoneFile != nil
+	msg := map[string]any{
+		"event":          "bridge.status",
+		"phoneConnected": connected,
+		"devicePath":     h.phoneDevice,
+		"uuid":           mediathangSppUUID,
+	}
+	b, _ := json.Marshal(msg)
+	return b
+}
+
+func (h *BridgeHub) addClient(c *wsClient) {
+	h.mu.Lock()
+	h.clients[c] = struct{}{}
+	statusMsg := h.statusPayloadLocked()
+	lastMedia := append([]byte(nil), h.lastMediaFrame...)
+	lastLoc := append([]byte(nil), h.lastLocationFrame...)
+	lastCfg := append([]byte(nil), h.lastConfigFrame...)
+	phoneConnected := h.phoneFile != nil
+	h.mu.Unlock()
+
+	_ = c.sendText(statusMsg)
+	if phoneConnected && len(lastMedia) > 0 {
+		_ = c.sendText(lastMedia)
+	}
+	if phoneConnected && len(lastLoc) > 0 {
+		_ = c.sendText(lastLoc)
+	}
+	if phoneConnected && len(lastCfg) > 0 {
+		_ = c.sendText(lastCfg)
+	}
+}
+
+func (h *BridgeHub) removeClient(c *wsClient) {
+	h.mu.Lock()
+	delete(h.clients, c)
+	h.mu.Unlock()
+	c.close()
+}
+
+func (h *BridgeHub) broadcastToUI(line []byte) {
+	s := string(line)
+	h.mu.Lock()
+	// Cache latest media.now_playing, location.update, and config.sync frames for instant UI reload sync
+	if strings.Contains(s, `"media.now_playing"`) {
+		h.lastMediaFrame = append([]byte(nil), line...)
+	} else if strings.Contains(s, `"location.update"`) {
+		h.lastLocationFrame = append([]byte(nil), line...)
+	} else if strings.Contains(s, `"config.sync"`) {
+		h.lastConfigFrame = append([]byte(nil), line...)
+	}
+	targets := make([]*wsClient, 0, len(h.clients))
+	for c := range h.clients {
+		targets = append(targets, c)
+	}
+	h.mu.Unlock()
+
+	for _, c := range targets {
+		if err := c.sendText(line); err != nil {
+			h.removeClient(c)
+		}
+	}
+}
+
+func (h *BridgeHub) writeToPhone(line []byte) error {
+	h.phoneWriteMu.Lock()
+	defer h.phoneWriteMu.Unlock()
+
+	h.mu.Lock()
+	f := h.phoneFile
+	h.mu.Unlock()
+
+	if f == nil {
+		return errors.New("android companion not connected over Bluetooth SPP")
+	}
+
+	out := make([]byte, len(line)+1)
+	copy(out, line)
+	out[len(line)] = '\n'
+	_, err := f.Write(out)
+	if err != nil {
+		// Stale or half-open RFCOMM socket: detach immediately so UI transitions cleanly and allows instant reconnect
+		go h.detachPhone(f)
+	}
+	return err
+}
+
+func (h *BridgeHub) attachPhone(devicePath string, f *os.File) {
+	h.mu.Lock()
+	if h.phoneFile != nil {
+		_ = h.phoneFile.Close()
+	}
+	h.phoneFile = f
+	h.phoneDevice = devicePath
+	statusMsg := h.statusPayloadLocked()
+	h.mu.Unlock()
+
+	log.Printf("Phone connected via Bluetooth SPP: %s", devicePath)
+	h.broadcastToUI(statusMsg)
+
+	// Ask Android immediately for the active media session snapshot and saved companion settings
+	_ = h.writeToPhone([]byte(`{"id":"bridge-init","method":"media.request_snapshot","params":{}}`))
+	_ = h.writeToPhone([]byte(`{"id":"bridge-cfg","method":"config.get","params":{}}`))
+
+	go h.readPhoneLoop(f, devicePath)
+}
+
+func (h *BridgeHub) detachPhone(expected *os.File) {
+	h.mu.Lock()
+	if expected != nil && h.phoneFile != expected {
+		h.mu.Unlock()
+		return
+	}
+	if h.phoneFile != nil {
+		_ = h.phoneFile.Close()
+		h.phoneFile = nil
+	}
+	h.phoneDevice = ""
+	h.lastMediaFrame = nil
+	statusMsg := h.statusPayloadLocked()
+	h.mu.Unlock()
+
+	log.Printf("Phone disconnected from Bluetooth SPP")
+	h.broadcastToUI(statusMsg)
+}
+
+func (h *BridgeHub) readPhoneLoop(f *os.File, devicePath string) {
+	defer h.detachPhone(f)
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimSpace(string(line))
+			if len(trimmed) > 0 && len(trimmed) <= maxLineBytes {
+				h.broadcastToUI([]byte(trimmed))
+			}
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				log.Printf("Bluetooth SPP read error (%s): %v", devicePath, err)
+			}
+			return
+		}
+	}
+}
+
+func (h *BridgeHub) handleUIMessage(c *wsClient, payload []byte) {
+	trimmed := strings.TrimSpace(string(payload))
+	if trimmed == "" {
+		return
+	}
+	if err := h.writeToPhone([]byte(trimmed)); err != nil {
+		// If this was a JSON-RPC request with an id, reply immediately with a clean error
+		var req struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal([]byte(trimmed), &req) == nil && req.ID != "" {
+			resp, _ := json.Marshal(map[string]any{
+				"id":    req.ID,
+				"error": "Waiting for MediaThang Android app over Bluetooth",
+			})
+			_ = c.sendText(resp)
+		}
+	}
+}
+
+// BlueZ org.bluez.Profile1 D-Bus server implementation
+type bluezProfile struct {
+	hub *BridgeHub
+}
+
+func (p *bluezProfile) Release() *dbus.Error {
+	log.Printf("BlueZ released MediaThang SPP profile")
+	p.hub.detachPhone(nil)
+	return nil
+}
+
+func (p *bluezProfile) NewConnection(device dbus.ObjectPath, fd dbus.UnixFD, props map[string]dbus.Variant) *dbus.Error {
+	f := os.NewFile(uintptr(fd), "mediathang-rfcomm")
+	if f == nil {
+		return dbus.MakeFailedError(errors.New("invalid rfcomm file descriptor"))
+	}
+	p.hub.attachPhone(string(device), f)
+	return nil
+}
+
+func (p *bluezProfile) RequestDisconnection(device dbus.ObjectPath) *dbus.Error {
+	log.Printf("BlueZ requested disconnection for %s", device)
+	p.hub.detachPhone(nil)
+	return nil
+}
+
+func registerBluezProfileLoop(hub *BridgeHub) {
+	for {
+		conn, err := registerBluezProfileOnce(hub)
+		if err != nil {
+			log.Printf("BlueZ profile registration retry in 3s: %v", err)
+			time.Sleep(3 * time.Second)
+			continue
+		}
+
+		// Health-check BlueZ D-Bus periodically so bluetoothd restarts auto-re-register the SPP profile
+		ticker := time.NewTicker(15 * time.Second)
+		bluezObj := conn.Object("org.bluez", dbus.ObjectPath("/org/bluez"))
+		for range ticker.C {
+			if call := bluezObj.Call("org.freedesktop.DBus.Peer.Ping", 0); call.Err != nil {
+				log.Printf("BlueZ D-Bus health check failed (%v); re-registering profile...", call.Err)
+				break
+			}
+		}
+		ticker.Stop()
+		_ = conn.Close()
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func registerBluezProfileOnce(hub *BridgeHub) (*dbus.Conn, error) {
+	conn, err := dbus.SystemBus()
+	if err != nil {
+		return nil, fmt.Errorf("system dbus connect: %w", err)
+	}
+
+	profile := &bluezProfile{hub: hub}
+	if err := conn.Export(profile, profileObjectPath, "org.bluez.Profile1"); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("export Profile1: %w", err)
+	}
+
+	opts := map[string]dbus.Variant{
+		"Name":                  dbus.MakeVariant("MediaThang Bridge"),
+		"Role":                  dbus.MakeVariant("server"),
+		"RequireAuthentication": dbus.MakeVariant(false),
+		"RequireAuthorization":  dbus.MakeVariant(false),
+		"AutoConnect":           dbus.MakeVariant(true),
+	}
+
+	obj := conn.Object("org.bluez", dbus.ObjectPath("/org/bluez"))
+	call := obj.Call("org.bluez.ProfileManager1.RegisterProfile", 0, profileObjectPath, mediathangSppUUID, opts)
+	if call.Err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("RegisterProfile(%s): %w", mediathangSppUUID, call.Err)
+	}
+
+	log.Printf("Registered BlueZ SPP profile UUID=%s at %s (unixFDs=%v)", mediathangSppUUID, profileObjectPath, conn.SupportsUnixFDs())
+	return conn, nil
+}
+
+// Minimal RFC 6455 WebSocket implementation (stdlib-only, supports fragmented & large base64 frames)
+func writeWSFrame(w io.Writer, opcode byte, payload []byte) error {
+	var header [10]byte
+	header[0] = 0x80 | (opcode & 0x0F)
+	n := len(payload)
+	var headerLen int
+	switch {
+	case n < 126:
+		header[1] = byte(n)
+		headerLen = 2
+	case n <= 65535:
+		header[1] = 126
+		binary.BigEndian.PutUint16(header[2:4], uint16(n))
+		headerLen = 4
+	default:
+		header[1] = 127
+		binary.BigEndian.PutUint64(header[2:10], uint64(n))
+		headerLen = 10
+	}
+	if _, err := w.Write(header[:headerLen]); err != nil {
+		return err
+	}
+	if n > 0 {
+		if _, err := w.Write(payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readWSFrame(r *bufio.Reader) (bool, byte, []byte, error) {
+	var b0b1 [2]byte
+	if _, err := io.ReadFull(r, b0b1[:]); err != nil {
+		return false, 0, nil, err
+	}
+	fin := (b0b1[0] & 0x80) != 0
+	opcode := b0b1[0] & 0x0F
+	masked := (b0b1[1] & 0x80) != 0
+	length := uint64(b0b1[1] & 0x7F)
+
+	switch length {
+	case 126:
+		var ext [2]byte
+		if _, err := io.ReadFull(r, ext[:]); err != nil {
+			return false, 0, nil, err
+		}
+		length = uint64(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(r, ext[:]); err != nil {
+			return false, 0, nil, err
+		}
+		length = binary.BigEndian.Uint64(ext[:])
+	}
+
+	if length > maxLineBytes {
+		return false, 0, nil, errors.New("websocket frame too large")
+	}
+
+	var maskKey [4]byte
+	if masked {
+		if _, err := io.ReadFull(r, maskKey[:]); err != nil {
+			return false, 0, nil, err
+		}
+	}
+
+	payload := make([]byte, length)
+	if length > 0 {
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return false, 0, nil, err
+		}
+		if masked {
+			for i := range payload {
+				payload[i] ^= maskKey[i%4]
+			}
+		}
+	}
+	return fin, opcode, payload, nil
+}
+
+func handleWSUpgrade(hub *BridgeHub, w http.ResponseWriter, r *http.Request) {
+	key := r.Header.Get("Sec-WebSocket-Key")
+	if key == "" {
+		http.Error(w, "missing Sec-WebSocket-Key", http.StatusBadRequest)
+		return
+	}
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijacking unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+
+	sum := sha1.Sum([]byte(strings.TrimSpace(key) + wsGUID))
+	accept := base64.StdEncoding.EncodeToString(sum[:])
+
+	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
+	if _, err := conn.Write([]byte(resp)); err != nil {
+		_ = conn.Close()
+		return
+	}
+
+	client := &wsClient{conn: conn, br: rw.Reader}
+	hub.addClient(client)
+	done := make(chan struct{})
+	defer func() {
+		close(done)
+		hub.removeClient(client)
+	}()
+
+	// Keepalive Ping every 30s to prevent half-open localhost sockets
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := client.sendPing(); err != nil {
+					client.close()
+					return
+				}
+			}
+		}
+	}()
+
+	var fragBuf []byte
+	for {
+		fin, opcode, payload, err := readWSFrame(client.br)
+		if err != nil {
+			return
+		}
+		switch opcode {
+		case 0x1: // Text frame (start of message)
+			if fin {
+				hub.handleUIMessage(client, payload)
+			} else {
+				fragBuf = append(fragBuf[:0], payload...)
+			}
+		case 0x0: // Continuation frame
+			if len(fragBuf)+len(payload) <= maxLineBytes {
+				fragBuf = append(fragBuf, payload...)
+				if fin {
+					hub.handleUIMessage(client, fragBuf)
+					fragBuf = fragBuf[:0]
+				}
+			} else {
+				fragBuf = fragBuf[:0]
+			}
+		case 0x8: // Close
+			return
+		case 0x9: // Ping
+			_ = client.sendPong(payload)
+		}
+	}
+}
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+
+	// Single-instance guard: if port 5055 is already bound by an active mediathang-bridge, exit cleanly
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Printf("mediathang-bridge already running on %s (%v); exiting cleanly", listenAddr, err)
+		os.Exit(0)
+	}
+
+	hub := newBridgeHub()
+	go registerBluezProfileLoop(hub)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		handleWSUpgrade(hub, w, r)
+	})
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		hub.mu.Lock()
+		b := hub.statusPayloadLocked()
+		hub.mu.Unlock()
+		_, _ = w.Write(b)
+	})
+
+	srv := &http.Server{Handler: mux}
+
+	// Graceful shutdown on SIGTERM/SIGINT so systemd restarts release port 5055 cleanly
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		hub.detachPhone(nil)
+		_ = srv.Close()
+		os.Exit(0)
+	}()
+
+	log.Printf("MediaThang Car Thing bridge listening on ws://%s/ws (BT SPP UUID %s)", listenAddr, mediathangSppUUID)
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("HTTP server exited: %v", err)
+	}
+}
