@@ -1,0 +1,6 @@
+{
+  "name": "Nocturne YouTube Studio",
+  "description": "Interactive Spotify Car Thing 800x480 UI redesign simulator, mock daemon, Android 14 YouTube Music provider blueprint, and Windows zero-install build and flash workbench for Nocturne.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

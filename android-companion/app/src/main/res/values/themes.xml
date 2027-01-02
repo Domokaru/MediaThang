@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MediaThangCompanion" parent="Theme.Material3.Dark.NoActionBar">
+        <!-- Material Design 3 Dark Color Tokens (MediaThang Cyan / Electric Violet) -->
+        <item name="colorPrimary">#45D9F8</item>
+        <item name="colorOnPrimary">#003542</item>
+        <item name="colorPrimaryContainer">#004E5F</item>
+        <item name="colorOnPrimaryContainer">#B8F0FF</item>
+
+        <item name="colorSecondary">#D28BFF</item>
+        <item name="colorOnSecondary">#3F0A63</item>
+        <item name="colorSecondaryContainer">#571E7E</item>
+        <item name="colorOnSecondaryContainer">#F3DAFF</item>
+
+        <item name="colorTertiary">#36F29A</item>
+        <item name="colorOnTertiary">#003820</item>
+        <item name="colorTertiaryContainer">#005232</item>
+        <item name="colorOnTertiaryContainer">#B6FCD2</item>
+
+        <item name="colorSurface">#0E1218</item>
+        <item name="colorSurfaceDim">#0B0F14</item>
+        <item name="colorSurfaceContainerLowest">#090C11</item>
+        <item name="colorSurfaceContainerLow">#131922</item>
+        <item name="colorSurfaceContainer">#171F2A</item>
+        <item name="colorSurfaceContainerHigh">#1E2734</item>
+        <item name="colorSurfaceContainerHighest">#263140</item>
+
+        <item name="colorOnSurface">#E6EDF6</item>
+        <item name="colorOnSurfaceVariant">#96A6BA</item>
+        <item name="colorOutline">#445468</item>
+        <item name="colorOutlineVariant">#273342</item>
+
+        <item name="android:statusBarColor">#0E1218</item>
+        <item name="android:navigationBarColor">#0E1218</item>
+        <item name="android:windowBackground">#0E1218</item>
+    </style>
+</resources>

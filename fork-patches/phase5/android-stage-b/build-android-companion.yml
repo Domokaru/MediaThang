@@ -1,0 +1,53 @@
+# Zero-Install Cloud APK Build for the Android 14 Companion Bridge
+#
+# Place this workflow in `.github/workflows/android-companion.yml` inside your
+# Android companion repository (or monorepo subdirectory `android-companion/`).
+# No Android Studio or Java SDK installation is needed on your Windows PC:
+# GitHub Actions compiles the debug APK and lets you download it directly to Android 14.
+
+name: Android 14 YTM Companion APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "android-companion/**"
+      - "crates/shared/generated/kotlin/**"
+      - ".github/workflows/android-companion.yml"
+
+jobs:
+  build-debug-apk:
+    name: Build Sideloadable Debug APK (Android 14 / API 34)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android-companion
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Sync generated Nocturne Kotlin wire schema
+        working-directory: .
+        run: |
+          mkdir -p android-companion/app/src/main/java/dev/nocturne/schema
+          cp crates/shared/generated/kotlin/*.kt android-companion/app/src/main/java/dev/nocturne/schema/
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Upload Sideloadable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nocturne-ytm-companion-android14-debug
+          path: android-companion/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

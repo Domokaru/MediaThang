@@ -1,0 +1,398 @@
+name: MediaThang Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag to publish (e.g. v1.0.0 — leave blank for build-only)'
+        required: false
+        default: ''
+      nocturne_tag:
+        description: 'Base Car Thing OS tag (or "latest")'
+        required: false
+        default: 'latest'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: mediathang-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  carthing-ui:
+    name: Typecheck & Build Car Thing UI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Build desktop simulator
+        run: npm run build
+
+      - name: Build slim Car Thing kiosk UI bundle
+        run: |
+          npm run build:device
+          test -f dist-device/index.html
+          du -sh dist-device
+          mkdir -p release-ui-bundle
+          cp -r dist-device/* release-ui-bundle/
+          cp scripts/install-mediathang-windows.bat release-ui-bundle/
+          cp scripts/install-mediathang-windows.ps1 release-ui-bundle/
+          cp scripts/install-mediathang-mac-linux.sh release-ui-bundle/
+          chmod +x release-ui-bundle/install-mediathang-mac-linux.sh
+
+      - name: Upload Car Thing UI updater bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: mediathang-carthing-ui
+          path: release-ui-bundle/
+          retention-days: 14
+
+  carthing-os:
+    name: Build Standalone Car Thing OS Image
+    needs: carthing-ui
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built Car Thing UI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: mediathang-carthing-ui
+          path: dist-device-dl
+
+      - name: Set up Go 1.22 (ARM64 Car Thing BT bridge)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: false
+
+      - name: Compile static ARM64 mediathang-bridge daemon
+        run: |
+          cd device-bridge
+          go mod tidy
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o ../mediathang-bridge .
+          cd ..
+          file mediathang-bridge
+          ls -lh mediathang-bridge
+
+      - name: Package standalone Terbium-ready OS image
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist-device
+          cp -r dist-device-dl/. dist-device/
+          rm -f dist-device/install-mediathang-windows.bat dist-device/install-mediathang-windows.ps1 dist-device/install-mediathang-mac-linux.sh
+          chmod +x scripts/build-standalone-os-image.sh
+          ./scripts/build-standalone-os-image.sh dist-device none "${{ inputs.nocturne_tag || 'latest' }}" terbium-artifact-files mediathang-bridge
+          ls -lh terbium-artifact-files
+
+      - name: Upload Standalone Car Thing OS Image (Terbium-ready)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mediathang-carthing-os
+          path: terbium-artifact-files/
+          retention-days: 14
+
+  android-apk:
+    name: Build Android 14 Companion APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Check APK signing keystore configuration
+        id: check-keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            echo "use_cache=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_cache=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore persistent CI APK signing keystore
+        if: steps.check-keystore.outputs.use_cache == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/mediathang-signing
+          key: mediathang-android-signing-v1
+
+      - name: Prepare consistent APK signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p "$HOME/.android/mediathang-signing"
+          KS_FILE="$HOME/.android/mediathang-signing/mediathang.jks"
+          PASS_FILE="$HOME/.android/mediathang-signing/store.pass"
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_FILE"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-mediathang}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+          else
+            if [[ ! -f "$KS_FILE" || ! -f "$PASS_FILE" ]]; then
+              openssl rand -hex 16 > "$PASS_FILE"
+              chmod 600 "$PASS_FILE"
+              KS_PASS="$(cat "$PASS_FILE")"
+              keytool -genkeypair -v \
+                -keystore "$KS_FILE" \
+                -storepass "$KS_PASS" \
+                -keypass "$KS_PASS" \
+                -alias mediathang \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=MediaThang Companion, O=MediaThang, C=US"
+            fi
+            KS_PASS="$(cat "$PASS_FILE")"
+            KEY_ALIAS="mediathang"
+            KEY_PASS="$KS_PASS"
+          fi
+          echo "::add-mask::${KS_PASS}"
+          echo "::add-mask::${KEY_PASS}"
+          {
+            echo "MEDIATHANG_KEYSTORE_PATH=${KS_FILE}"
+            echo "MEDIATHANG_KEYSTORE_PASSWORD=${KS_PASS}"
+            echo "MEDIATHANG_KEY_ALIAS=${KEY_ALIAS}"
+            echo "MEDIATHANG_KEY_PASSWORD=${KEY_PASS}"
+          } >> "$GITHUB_ENV"
+
+      - name: Compile MediaThang.apk
+        env:
+          ALPHA_VANTAGE_API_KEY: ${{ secrets.ALPHA_VANTAGE_API_KEY }}
+          MEDIATHANG_VERSION_CODE: ${{ github.run_number }}
+          MEDIATHANG_VERSION_NAME: 1.0.${{ github.run_number }}
+        run: |
+          gradle -p android-companion assembleRelease --no-daemon
+          cp android-companion/app/build/outputs/apk/release/app-release.apk MediaThang.apk
+          ls -lh MediaThang.apk
+
+      - name: Upload MediaThang.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: MediaThang-APK
+          path: MediaThang.apk
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [carthing-ui, carthing-os, android-apk]
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Package release archives & SHA-256 checksums
+        run: |
+          (cd release-artifacts/mediathang-carthing-os && zip -q ../../mediathang-carthing-os.zip meta.json superbird-boot.bin superbird.wic bandaid.ext4)
+          unzip -l mediathang-carthing-os.zip
+          (cd release-artifacts/mediathang-carthing-ui && zip -q -r ../../mediathang-carthing-ui.zip .)
+          cp release-artifacts/MediaThang-APK/MediaThang.apk ./MediaThang.apk
+          sha256sum mediathang-carthing-os.zip MediaThang.apk mediathang-carthing-ui.zip > SHA256SUMS.txt
+          ls -lh mediathang-carthing-os.zip MediaThang.apk mediathang-carthing-ui.zip SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            RELEASE_TAG="$INPUT_TAG"
+            IS_ROLLING="false"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            RELEASE_TAG="$REF_NAME"
+            IS_ROLLING="false"
+          else
+            RELEASE_TAG="latest"
+            IS_ROLLING="true"
+          fi
+
+          SHORT="${COMMIT_SHA:0:7}"
+          BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
+
+          if [[ "$IS_ROLLING" == "true" ]]; then
+            RELEASE_TITLE="MediaThang Latest (${SHORT})"
+            RELEASE_NOTES="$(printf '%s\n' \
+              "Automated build from \`main\` commit \`${SHORT}\` (${BUILD_DATE})." \
+              "" \
+              "### Included Downloads" \
+              "- **\`mediathang-carthing-os.zip\`** — Standalone 1-file Car Thing OS image (flash directly at [terbium.app](https://terbium.app))" \
+              "- **\`MediaThang.apk\`** — Android 14+ Material 3 companion app" \
+              "- **\`mediathang-carthing-ui.zip\`** — Fast 5-second USB UI updater bundle" \
+              "- **\`SHA256SUMS.txt\`** — File integrity checksums")"
+          else
+            RELEASE_TITLE="MediaThang ${RELEASE_TAG}"
+            RELEASE_NOTES=""
+          fi
+
+          if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Updating existing release ${RELEASE_TAG}..."
+            if [[ "$IS_ROLLING" == "true" ]]; then
+              gh api -X PATCH "repos/${REPO}/git/refs/tags/${RELEASE_TAG}" \
+                -f sha="$COMMIT_SHA" \
+                -F force=true >/dev/null 2>&1 || true
+            fi
+            gh release upload "$RELEASE_TAG" \
+              --repo "$REPO" \
+              mediathang-carthing-os.zip \
+              MediaThang.apk \
+              mediathang-carthing-ui.zip \
+              SHA256SUMS.txt \
+              --clobber
+            if [[ "$IS_ROLLING" == "true" ]]; then
+              gh release edit "$RELEASE_TAG" \
+                --repo "$REPO" \
+                --title "$RELEASE_TITLE" \
+                --notes "$RELEASE_NOTES" \
+                --latest
+            fi
+          else
+            echo "Creating new release ${RELEASE_TAG}..."
+            if [[ "$IS_ROLLING" == "true" ]]; then
+              gh release create "$RELEASE_TAG" \
+                --repo "$REPO" \
+                --target "$COMMIT_SHA" \
+                mediathang-carthing-os.zip \
+                MediaThang.apk \
+                mediathang-carthing-ui.zip \
+                SHA256SUMS.txt \
+                --title "$RELEASE_TITLE" \
+                --notes "$RELEASE_NOTES" \
+                --latest
+            else
+              gh release create "$RELEASE_TAG" \
+                --repo "$REPO" \
+                --target "$COMMIT_SHA" \
+                mediathang-carthing-os.zip \
+                MediaThang.apk \
+                mediathang-carthing-ui.zip \
+                SHA256SUMS.txt \
+                --title "$RELEASE_TITLE" \
+                --generate-notes \
+                --latest
+            fi
+          fi
+
+  cleanup-old-runs:
+    name: Clean Up Previous Runs & Artifacts
+    needs: [carthing-ui, carthing-os, android-apk, publish-release]
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prune obsolete workflow runs and stale artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          UI_RESULT: ${{ needs.carthing-ui.result }}
+          OS_RESULT: ${{ needs.carthing-os.result }}
+          APK_RESULT: ${{ needs.android-apk.result }}
+        run: |
+          set -euo pipefail
+
+          CURRENT_BUILD_OK="true"
+          if [[ "$UI_RESULT" != "success" || "$OS_RESULT" != "success" || "$APK_RESULT" != "success" ]]; then
+            CURRENT_BUILD_OK="false"
+            echo "Current build did not fully succeed — preserving the latest previous successful run as fallback."
+          fi
+
+          # Fetch all workflow runs across all workflows in the repository
+          RUNS_JSON="$(gh api --paginate "repos/${REPO}/actions/runs?per_page=100" --jq '.workflow_runs[] | {id, status, conclusion, created_at}' | jq -s 'sort_by(.created_at) | reverse')"
+
+          # Determine which run IDs to preserve:
+          # 1) Always keep the current run
+          # 2) Never touch other in-progress/queued/waiting runs
+          # 3) If current build failed, also preserve the single most recent successful run
+          KEEP_FALLBACK_ID=""
+          if [[ "$CURRENT_BUILD_OK" == "false" ]]; then
+            KEEP_FALLBACK_ID="$(printf '%s' "$RUNS_JSON" | jq -r --argjson cur "$CURRENT_RUN_ID" '[.[] | select(.id != $cur and .status == "completed" and .conclusion == "success")][0].id // ""')"
+            if [[ -n "$KEEP_FALLBACK_ID" ]]; then
+              echo "Preserving fallback successful run ID: ${KEEP_FALLBACK_ID}"
+            fi
+          fi
+
+          DELETE_RUN_IDS="$(printf '%s' "$RUNS_JSON" | jq -r --argjson cur "$CURRENT_RUN_ID" --arg fb "$KEEP_FALLBACK_ID" '
+            .[]
+            | select(.id != $cur)
+            | select(.status == "completed")
+            | select(($fb == "") or ((.id | tostring) != $fb))
+            | .id
+          ')"
+
+          DELETED_RUNS=0
+          for run_id in $DELETE_RUN_IDS; do
+            echo "Deleting old workflow run ${run_id}..."
+            if gh api -X DELETE "repos/${REPO}/actions/runs/${run_id}" >/dev/null 2>&1; then
+              DELETED_RUNS=$((DELETED_RUNS + 1))
+            else
+              echo "Skipped run ${run_id} (already deleted or protected)"
+            fi
+          done
+
+          # Also prune any orphaned/stale artifacts not belonging to the current (or preserved fallback) run
+          ARTIFACTS_JSON="$(gh api --paginate "repos/${REPO}/actions/artifacts?per_page=100" --jq '.artifacts[] | {id, run_id: (.workflow_run.id // 0), expired}' | jq -s '.')"
+          ACTIVE_RUN_IDS="$(printf '%s' "$RUNS_JSON" | jq -r --argjson cur "$CURRENT_RUN_ID" --arg fb "$KEEP_FALLBACK_ID" '
+            [.[] | select(.id == $cur or .status != "completed" or (($fb != "") and ((.id | tostring) == $fb))) | .id]
+            | unique
+          ')"
+
+          DELETE_ART_IDS="$(printf '%s' "$ARTIFACTS_JSON" | jq -r --argjson keep "$ACTIVE_RUN_IDS" '
+            .[]
+            | select(.expired == false)
+            | select((.run_id as $rid | ($keep | index($rid))) == null)
+            | .id
+          ')"
+
+          DELETED_ARTS=0
+          for art_id in $DELETE_ART_IDS; do
+            echo "Deleting stale artifact ${art_id}..."
+            if gh api -X DELETE "repos/${REPO}/actions/artifacts/${art_id}" >/dev/null 2>&1; then
+              DELETED_ARTS=$((DELETED_ARTS + 1))
+            fi
+          done
+
+          echo "Cleanup complete: deleted ${DELETED_RUNS} old workflow run(s) and ${DELETED_ARTS} stale artifact(s)."
